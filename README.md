@@ -92,3 +92,4 @@ python "Lighthack_Bridge_GUI.py"
 ## License
 
 Released under the [MIT License](LICENSE).
+This program will change licenses in the next release. Watch this space!
