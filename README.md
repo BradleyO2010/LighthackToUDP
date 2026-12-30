@@ -92,4 +92,4 @@ python "Lighthack_Bridge_GUI.py"
 ## License
 
 Released under the [MIT License](LICENSE).
-This program will change licenses in the next release. Watch this space!
+This program will change licenses in the next release (1.2.0). [PolyForm Noncommercial License 1.0.0](LICENSE(1.2.0+).md)!
