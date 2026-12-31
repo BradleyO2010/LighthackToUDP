@@ -7,13 +7,21 @@ import threading
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox
+import serial  # type: ignore[import-not-found, reportMissingModuleSource]
+import serial.tools.list_ports  # type: ignore[import-not-found, reportMissingModuleSource]
+from PIL import Image, ImageTk # type: ignore
+from gumroad_license import (
+    check_cached_license,
+    save_license_state,
+    verify_gumroad_key,
+)
+import struct
+import urllib.request
+import webbrowser
 
-import serial
-import serial.tools.list_ports
-from PIL import Image, ImageTk
 
 try:
-    import pystray
+    import pystray # type: ignore
     HAS_TRAY = True
 except ImportError:
     HAS_TRAY = False
@@ -24,9 +32,16 @@ SLIP_ESC_END = 0xDC
 SLIP_ESC_ESC = 0xDD
 
 APP_NAME = "LighthackBridge"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 PDF_FILENAME = "Lighthack_Bridge_Help.pdf"
 ICON_FILENAME = "osc-bridge-256.ico"
+GITHUB_REPO = "BradleyO2010/LighthackToUDP"
+
+DEFAULT_IP_PRESETS = [
+            "10.101.90.101",  # ETC Element Primary
+            "10.101.90.102",  # ETC Element Backup / Secondary
+            "127.0.0.1",      # ETC Nomad (Localhost)
+        ]
 
 THEMES = {
     "dark": {
@@ -90,16 +105,28 @@ def get_config_path() -> str:
 
 
 def get_local_ips() -> str:
-    ips = []
+    lan_ips = []
+    link_local = []
     try:
         hostname = socket.gethostname()
         for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
             ip = info[4][0]
-            if not ip.startswith("127.") and ip not in ips:
-                ips.append(ip)
+            if ip.startswith("127."):
+                continue
+            if ip.startswith("169.254."):
+                if ip not in link_local:
+                    link_local.append(ip)
+            elif ip not in lan_ips:
+                lan_ips.append(ip)
     except Exception:
         pass
-    return ", ".join(ips) if ips else "No active network"
+    ips = lan_ips if lan_ips else link_local
+    if not ips:
+        return "No active network"
+    if len(ips) > 2:
+        return f"{ips[0]}, {ips[1]} (+{len(ips) - 2})"
+    return ", ".join(ips)
+
 
 
 def slip_encode(packet: bytes) -> bytes:
@@ -117,6 +144,65 @@ def slip_encode(packet: bytes) -> bytes:
 
 def build_osc_ping() -> bytes:
     return b"/eos/ping\x00\x00\x00,\x00\x00\x00"
+
+def _parse_version(ver_str: str) -> tuple[int, ...]:
+    cleaned = ver_str.strip().lstrip("vV").split("-")[0]
+    parts = []
+    for p in cleaned.split("."):
+        try:
+            parts.append(int(p))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
+
+
+def format_osc_packet(packet: bytes) -> str:
+    """Decode raw OSC 1.1 bytes into a clean human-readable address + arguments string."""
+    try:
+        if not packet.startswith(b"/"):
+            return packet.decode("utf-8", errors="replace")
+
+        end_addr = packet.find(b"\x00")
+        if end_addr == -1:
+            return packet.decode("utf-8", errors="replace")
+        address = packet[:end_addr].decode("utf-8", errors="replace")
+        idx = (end_addr + 4) & ~3
+
+        if idx >= len(packet) or packet[idx : idx + 1] != b",":
+            return address
+
+        end_tags = packet.find(b"\x00", idx)
+        if end_tags == -1:
+            return address
+        tags = packet[idx + 1 : end_tags].decode("ascii", errors="ignore")
+        idx = (end_tags + 4) & ~3
+
+        args = []
+        for tag in tags:
+            if tag == "i" and idx + 4 <= len(packet):
+                val = struct.unpack(">i", packet[idx : idx + 4])[0]
+                args.append(str(val))
+                idx += 4
+            elif tag == "f" and idx + 4 <= len(packet):
+                val = struct.unpack(">f", packet[idx : idx + 4])[0]
+                args.append(f"{val:.3f}".rstrip("0").rstrip(".") or "0")
+                idx += 4
+            elif tag == "s":
+                end_s = packet.find(b"\x00", idx)
+                if end_s == -1:
+                    break
+                s_val = packet[idx:end_s].decode("utf-8", errors="replace")
+                args.append(f'"{s_val}"')
+                idx = (end_s + 4) & ~3
+            elif tag == "T":
+                args.append("True")
+            elif tag == "F":
+                args.append("False")
+
+        return f"{address}  [{', '.join(args)}]" if args else address
+    except Exception:
+        return repr(packet)
+
 
 
 class LighthackBridgeGUI:
@@ -161,6 +247,7 @@ class LighthackBridgeGUI:
         self.rx_count = 0
 
         self.config = self.load_config()
+        self.saved_ips = self.config.get("saved_ips", list(DEFAULT_IP_PRESETS))
         self.theme = self.config.get("theme", "dark")
         if self.theme not in THEMES:
             self.theme = "dark"
@@ -172,21 +259,85 @@ class LighthackBridgeGUI:
         if self.config.get("auto_start", False) and self.port_var.get():
             self.root.after(500, self.start_bridge)
 
+        licensed, _ = check_cached_license()
+        self.update_license_banner()
+        if not licensed:
+            self.root.after(200, lambda: self.show_license_dialog(force_prompt=True))
+        elif self.config.get("auto_start", False) and self.port_var.get():
+            self.root.after(500, self.start_bridge)
+
+
     def open_help_shortcut(self, event=None):
         del event
         self.open_help_pdf()
+
+    def check_for_updates(self, manual: bool = False):
+        if "YOUR_USERNAME" in GITHUB_REPO:
+            if manual:
+                messagebox.showinfo("Update Check", "Set GITHUB_REPO in the script to enable update checks.")
+            return
+
+        def _worker():
+            api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+            req = urllib.request.Request(
+                api_url,
+                headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                latest_tag = data.get("tag_name", "").strip()
+                html_url = data.get("html_url", f"https://github.com/{GITHUB_REPO}/releases")
+
+                if latest_tag and _parse_version(latest_tag) > _parse_version(APP_VERSION):
+                    self.log(f"Update available: {latest_tag} (current: v{APP_VERSION})")
+
+                    def _prompt():
+                        if messagebox.askyesno(
+                            "Update Available",
+                            f"A newer version ({latest_tag}) of ETC Lighthack Bridge is available!\n"
+                            f"You are currently running v{APP_VERSION}.\n\n"
+                            "Would you like to open the download page?",
+                        ):
+                            webbrowser.open(html_url)
+
+                    self.root.after(0, _prompt)
+                elif manual:
+                    self.log(f"You are running the latest version (v{APP_VERSION}).")
+                    self.root.after(
+                        0,
+                        lambda: messagebox.showinfo(
+                            "Up to Date",
+                            f"ETC Lighthack Bridge v{APP_VERSION} is the latest release.",
+                        ),
+                    )
+            except Exception as e:
+                if manual:
+                    self.log(f"Update check failed: {e}")
+                    self.root.after(
+                        0,
+                        lambda: messagebox.showwarning(
+                            "Update Check Failed",
+                            "Could not reach GitHub to check for updates.\nCheck your internet connection.",
+                        ),
+                    )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
 
     def load_config(self) -> dict:
         defaults = {
             "com_port": "",
             "baud_rate": "115200",
             "element_ip": "10.101.90.101",
+            "saved_ips": list(DEFAULT_IP_PRESETS),
             "element_rx_port": "8000",
             "laptop_rx_port": "8001",
             "theme": "dark",
             "auto_start": False,
             "send_handshake": True,
         }
+
         try:
             with open(get_config_path(), "r", encoding="utf-8") as f:
                 defaults.update(json.load(f))
@@ -201,12 +352,14 @@ class LighthackBridgeGUI:
             "com_port": com_port,
             "baud_rate": self.baud_var.get().strip(),
             "element_ip": self.ip_var.get().strip(),
+            "saved_ips": self.saved_ips,
             "element_rx_port": self.tx_port_var.get().strip(),
             "laptop_rx_port": self.rx_port_var.get().strip(),
             "theme": self.theme,
             "auto_start": bool(self.auto_start_var.get()),
             "send_handshake": bool(self.handshake_var.get()),
         }
+
         try:
             with open(get_config_path(), "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
@@ -215,38 +368,62 @@ class LighthackBridgeGUI:
 
     def _build_ui(self):
         pad = {"padx": 10, "pady": 5}
+
         cfg = ttk.LabelFrame(self.root, text="Connection Settings", padding=10)
         cfg.pack(fill="x", **pad)
 
+        # --- REPLACE ROWS 0, 1, AND 2 WITH THIS BLOCK ---
+        # Row 0: COM Port + Baud + Refresh
         ttk.Label(cfg, text="Lighthack COM Port:").grid(row=0, column=0, sticky="w", pady=4)
         self.port_var = tk.StringVar()
-        self.port_combo = ttk.Combobox(cfg, textvariable=self.port_var, width=25, state="readonly")
+        self.port_combo = ttk.Combobox(cfg, textvariable=self.port_var, width=22, state="readonly")
         self.port_combo.grid(row=0, column=1, sticky="w", padx=6, pady=4)
 
         self.baud_var = tk.StringVar(value=str(self.config.get("baud_rate", "115200")))
         self.baud_combo = ttk.Combobox(
-            cfg, textvariable=self.baud_var,
+            cfg,
+            textvariable=self.baud_var,
             values=["115200", "57600", "38400", "9600"],
-            width=8, state="readonly",
+            width=7,
+            state="readonly",
         )
         self.baud_combo.grid(row=0, column=2, sticky="w", padx=(0, 6), pady=4)
 
-        self.refresh_btn = ttk.Button(cfg, text="Refresh", command=self.refresh_ports, width=9)
-        self.refresh_btn.grid(row=0, column=3, sticky="w", pady=4)
+        self.refresh_btn = ttk.Button(cfg, text="Refresh", command=self.refresh_ports, width=8)
+        self.refresh_btn.grid(row=0, column=3, sticky="e", pady=4)
 
+        # Row 1: Element IP Preset Combobox + Save IP + Test Ping
         ttk.Label(cfg, text="Element IP Address:").grid(row=1, column=0, sticky="w", pady=4)
         self.ip_var = tk.StringVar(value=self.config["element_ip"])
-        self.ip_entry = ttk.Entry(cfg, textvariable=self.ip_var, width=28)
-        self.ip_entry.grid(row=1, column=1, sticky="w", padx=6, pady=4)
+        self.ip_combo = ttk.Combobox(
+            cfg,
+            textvariable=self.ip_var,
+            values=self.saved_ips,
+            width=22,
+            state="normal",  # Allows both typing custom IPs and picking presets
+        )
+        self.ip_combo.grid(row=1, column=1, sticky="w", padx=6, pady=4)
 
-        self.ping_btn = ttk.Button(cfg, text="Test Ping", command=self.test_element_ping, width=10)
-        self.ping_btn.grid(row=1, column=2, columnspan=2, sticky="w", pady=4)
+        self.save_ip_btn = ttk.Button(cfg, text="Save IP", command=self.save_current_ip, width=7)
+        self.save_ip_btn.grid(row=1, column=2, sticky="w", padx=(0, 6), pady=4)
 
+        self.ping_btn = ttk.Button(cfg, text="Test Ping", command=self.test_element_ping, width=8)
+        self.ping_btn.grid(row=1, column=3, sticky="e", pady=4)
+
+
+        # Row 2: Element RX Port + Laptop IP Readout
         ttk.Label(cfg, text="Element OSC RX Port:").grid(row=2, column=0, sticky="w", pady=4)
         self.tx_port_var = tk.StringVar(value=self.config["element_rx_port"])
         self.tx_port_entry = ttk.Entry(cfg, textvariable=self.tx_port_var, width=12)
         self.tx_port_entry.grid(row=2, column=1, sticky="w", padx=6, pady=4)
 
+        self.local_ip_label = ttk.Label(
+            cfg, text=f"Laptop IP: {get_local_ips()}", wraplength=230, justify="left"
+        )
+        self.local_ip_label.grid(row=2, column=2, columnspan=2, sticky="w", pady=4)
+        # ------------------------------------------------
+
+        # Row 3: Laptop RX Port + Options (stays right below as-is)
         self.local_ip_label = ttk.Label(cfg, text=f"Laptop IP: {get_local_ips()}")
         self.local_ip_label.grid(row=2, column=2, columnspan=2, sticky="w", pady=4)
 
@@ -313,7 +490,106 @@ class LighthackBridgeGUI:
         )
         self.log_box.pack(side="left", fill="both", expand=True)
         self.log_scroll.configure(command=self.log_box.yview)
+
+        # Bottom License Status Bar
+        lic_bar = ttk.Frame(self.root)
+        lic_bar.pack(fill="x", padx=10, pady=(0, 8))
+
+        self.license_label = ttk.Label(lic_bar, text="")
+        self.license_label.pack(side="left")
+
+        self.license_btn = ttk.Button(
+         lic_bar, text="License...", command=lambda: self.show_license_dialog(False), width=10
+        )
+        self.license_btn.pack(side="right")
+
+        self.update_btn = ttk.Button(
+         lic_bar, text="Updates", command=lambda: self.check_for_updates(manual=True), width=9
+        )
+        self.update_btn.pack(side="right", padx=(0, 6))
+
+
         self.apply_theme()
+
+    def update_license_banner(self):
+        ok, status_msg = check_cached_license()
+        t = THEMES.get(self.theme, THEMES["dark"])
+        self.license_label.configure(text=status_msg, foreground=t["muted"] if ok else t["err"])
+
+    def show_license_dialog(self, force_prompt: bool = False):
+        win = tk.Toplevel(self.root)
+        win.title("Software License — ETC Lighthack Bridge")
+        win.geometry("480x280")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        t = THEMES.get(self.theme, THEMES["dark"])
+        win.configure(bg=t["bg"])
+
+        try:
+            win.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+            val = ctypes.c_int(0 if self.theme == "light" else 1)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+        except Exception:
+            pass
+
+        if force_prompt:
+            win.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(frm, text="Select License Mode", font=("Segoe UI", 11, "bold")).pack(
+            anchor="w", pady=(0, 6)
+        )
+
+        ttk.Label(
+            frm,
+            text=(
+                "• Schools, students & non-commercial users: Free under PolyForm Noncommercial 1.0.0. Use key 'NonCommercial'.\n"
+                "• Commercial theatres & production companies: Enter your 12-Month License Key."
+            ),
+            wraplength=450,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+
+        key_row = ttk.Frame(frm)
+        key_row.pack(fill="x", pady=4)
+        ttk.Label(key_row, text="License Key:").pack(side="left")
+        key_var = tk.StringVar()
+        key_entry = ttk.Entry(key_row, textvariable=key_var, width=36)
+        key_entry.pack(side="left", padx=8)
+        key_entry.focus_set()
+
+        msg_label = ttk.Label(frm, text="", wraplength=450)
+        msg_label.pack(anchor="w", pady=6)
+
+        def _activate_key():
+            msg_label.configure(text="Verifying License key with Gumroad...", foreground=t["muted"])
+            win.update_idletasks()
+            ok, msg = verify_gumroad_key(key_var.get())
+            if ok:
+                self.log(msg)
+                self.update_license_banner()
+                win.destroy()
+                if force_prompt and self.config.get("auto_start", False) and self.port_var.get():
+                    self.root.after(300, self.start_bridge)
+            else:
+                msg_label.configure(text=msg, foreground=t["err"])
+
+        def _use_educational():
+            save_license_state({"mode": "educational"})
+            self.log("Activated Educational / Non-Commercial License (Free).")
+            self.update_license_banner()
+            win.destroy()
+            if force_prompt and self.config.get("auto_start", False) and self.port_var.get():
+                self.root.after(300, self.start_bridge)
+
+        btn_row = ttk.Frame(frm)
+        btn_row.pack(fill="x", pady=(10, 0))
+        ttk.Button(btn_row, text="Activate Product Key", command=_activate_key).pack(side="left", expand=True)
 
     def on_theme_change(self, event=None):
         del event
@@ -336,6 +612,7 @@ class LighthackBridgeGUI:
         style.configure("TLabel", background=t["bg"], foreground=t["fg"])
         style.configure("TCheckbutton", background=t["bg"], foreground=t["fg"])
         style.map("TCheckbutton", background=[("active", t["bg"])])
+
         self.local_ip_label.configure(foreground=t["muted"])
 
         style.configure(
@@ -368,9 +645,11 @@ class LighthackBridgeGUI:
         )
         style.map(
             "TCombobox",
-            fieldbackground=[("readonly", t["input_bg"]), ("disabled", t["panel"])],
-            background=[("readonly", t["input_bg"]), ("disabled", t["panel"])],
-            foreground=[("readonly", t["input_fg"]), ("disabled", "#64748b")],
+            fieldbackground=[("readonly", t["input_bg"]), ("disabled", t["panel"]), ("!disabled", t["input_bg"])],
+            background=[("readonly", t["input_bg"]), ("disabled", t["panel"]), ("!disabled", t["input_bg"])],
+            foreground=[("readonly", t["input_fg"]), ("disabled", "#64748b"), ("!disabled", t["input_fg"])],
+            selectbackground=[("readonly", t["input_bg"])],
+            selectforeground=[("readonly", t["input_fg"])],
         )
 
         for sb_style in ("TScrollbar", "Vertical.TScrollbar"):
@@ -392,11 +671,27 @@ class LighthackBridgeGUI:
         self.root.option_add("*TCombobox*Listbox*Foreground", t["input_fg"])
         self.root.option_add("*TCombobox*Listbox*selectBackground", t["btn_active"])
         self.root.option_add("*TCombobox*Listbox*selectForeground", t["fg"])
+
+        for cb in (self.port_combo, self.baud_combo, self.ip_combo, self.theme_combo):
+            try:
+                popdown = cb.tk.eval(f"ttk::combobox::PopdownWindow {cb}")
+                cb.tk.call(
+                    f"{popdown}.f.l",
+                    "configure",
+                    "-background", t["input_bg"],
+                    "-foreground", t["input_fg"],
+                    "-selectbackground", t["btn_active"],
+                    "-selectforeground", t["fg"],
+                )
+            except Exception:
+                pass
+
         self.log_box.configure(
             bg=t["log_bg"], fg=t["log_fg"], insertbackground=t["fg"],
             highlightbackground=t["border"], highlightcolor=t["border"],
         )
         self._refresh_status_label()
+        self.update_license_banner()
 
         try:
             self.root.update_idletasks()
@@ -407,6 +702,7 @@ class LighthackBridgeGUI:
             )
         except Exception:
             pass
+
 
     def _refresh_status_label(self):
         t = THEMES.get(self.theme, THEMES["dark"])
@@ -512,9 +808,11 @@ class LighthackBridgeGUI:
         self.port_combo.configure(state=combo_state)
         self.baud_combo.configure(state=combo_state)
         self.refresh_btn.configure(state=state)
-        self.ip_entry.configure(state=state)
+        self.ip_combo.configure(state="normal" if state == "normal" else "disabled")
+        self.save_ip_btn.configure(state=state)
         self.tx_port_entry.configure(state=state)
         self.rx_port_entry.configure(state=state)
+
 
     def toggle_bridge(self):
         if not self.running:
@@ -523,6 +821,14 @@ class LighthackBridgeGUI:
             self.stop_bridge()
 
     def start_bridge(self):
+
+        licensed, lic_msg = check_cached_license()
+        if not licensed:
+            self.log(f"LICENSE REQUIRED: {lic_msg}")
+            self.show_license_dialog(force_prompt=False)
+            return
+
+
         selection = self.port_var.get()
         if not selection:
             self.log("ERROR: No COM port selected.")
@@ -647,7 +953,7 @@ class LighthackBridgeGUI:
                                     self.tx_count += 1
                                     self.update_counters()
                                     if self.verbose_var.get():
-                                        self.log(f"Box -> Eos: {pkt}")
+                                        self.log(f"Box -> Eos: {format_osc_packet(pkt)}")
                                 except Exception as e:
                                     self.log(f"UDP send error: {e}")
                             buf.clear()
@@ -683,7 +989,7 @@ class LighthackBridgeGUI:
                     self.rx_count += 1
                     self.update_counters()
                     if self.verbose_var.get():
-                        self.log(f"Eos -> Box: {packet}")
+                        self.log(f"Eos -> Box: {format_osc_packet(packet)}")
             except socket.timeout:
                 continue
             except Exception as e:
@@ -765,6 +1071,19 @@ class LighthackBridgeGUI:
             self.root.focus_force()
 
         self.root.after(0, _show)
+
+    def save_current_ip(self):
+        ip = self.ip_var.get().strip()
+        if not ip:
+            return
+        if ip not in self.saved_ips:
+            self.saved_ips.insert(0, ip)
+            self.ip_combo["values"] = self.saved_ips
+            self.log(f"Saved console IP preset: {ip}")
+        else:
+            self.log(f"IP {ip} is already in presets.")
+        self.save_config()
+
 
     def on_close(self):
         self.running = False
